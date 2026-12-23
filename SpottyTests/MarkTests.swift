@@ -50,6 +50,30 @@ final class MarkTests: XCTestCase {
         XCTAssertFalse(along.path.contains(CGPoint(x: 2, y: 100)))
     }
 
+    func testInkAndCalligraphyLeaveNoGapsWhereAStrokeTurnsOrCrossesItself() {
+        // Two loops, a run across them, then sharply back over it.
+        let loops = (0...80).map { CGPoint(x: 100 + 30 * cos(Double($0) / 6), y: 100 + 30 * sin(Double($0) / 6)) }
+        let across = (1...20).map { CGPoint(x: 120 - Double($0) * 5, y: 120 - Double($0) * 2) }
+        let points = loops + across + across.reversed().map { CGPoint(x: $0.x, y: $0.y + 1) }
+        for stroke in [StrokeStyle.ink, .calligraphy] {
+            var style = ToolStyle(color: .annotationRed, width: 10, stroke: stroke)
+            style.strokeOptions.thinning = 0
+            style.strokeOptions.taper = 0
+            style.strokeOptions.nibEdge = 50
+            let mark = mark(.pen, points, style: style), path = mark.paint.path
+            // The round part of either pen: ink's full width, or half of it along the nib. Nearly all
+            // of the radius, as dots have flat sides.
+            let radius = (stroke == .ink ? 5 : 2.5) * 0.95
+            // Ink ends start at a fifth of the width.
+            for point in MarkGeometry.resample(mark.points, times: mark.times, spacing: 2).points.dropFirst(3).dropLast(3) {
+                for angle in stride(from: 0, to: 2 * Double.pi, by: .pi / 8) {
+                    let edge = CGPoint(x: point.x + radius * cos(angle), y: point.y + radius * sin(angle))
+                    XCTAssertTrue(path.contains(edge), "\(stroke) leaves a gap at \(edge)")
+                }
+            }
+        }
+    }
+
     func testHighlighterStrokesStraightenOnlyWhenEnabled() {
         let straightening = ToolStyle(color: .highlighterYellow, width: 16, straightenTolerance: 6)
         let wobbly = (0...20).map { CGPoint(x: Double($0) * 10, y: 100 + ($0.isMultiple(of: 2) ? 2 : -2)) }

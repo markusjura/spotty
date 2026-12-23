@@ -256,39 +256,69 @@ enum MarkGeometry {
         let angle = -nibAngle * .pi / 180
         let nib = CGPoint(x: cos(angle) * width / 2, y: sin(angle) * width / 2)
         let path = band(points, radii: points.map { _ in max(0.3, width * nibEdge) / 2 })
-        for index in 1..<max(points.count, 1) {
-            let from = points[index - 1], to = points[index]
-            // Each swept parallelogram winds the same way as the band, so a nonzero fill unions them.
-            let windsBackward = (to.x - from.x) * nib.y - (to.y - from.y) * nib.x > 0
-            let corners = [CGPoint(x: from.x + nib.x, y: from.y + nib.y), CGPoint(x: to.x + nib.x, y: to.y + nib.y),
-                           CGPoint(x: to.x - nib.x, y: to.y - nib.y), CGPoint(x: from.x - nib.x, y: from.y - nib.y)]
-            path.addLines(between: windsBackward ? corners.reversed() : corners)
-            path.closeSubpath()
+        // Each run of segments swept to the same side of the nib is one ribbon, wound the same way as
+        // the band, so a nonzero fill unions them.
+        let sides = zip(points, points.dropFirst()).map { from, to in (to.x - from.x) * nib.y - (to.y - from.y) * nib.x > 0 }
+        var start = 0
+        for index in sides.indices where index == sides.count - 1 || sides[index + 1] != sides[index] {
+            let offset = sides[index] ? nib : CGPoint(x: -nib.x, y: -nib.y)
+            addRibbon(points[start...(index + 1)], offsets: Array(repeating: offset, count: index + 2 - start), to: path)
+            start = index + 1
         }
         return path
     }
 
-    /// A stroke with a round dot of `radii[i]` at each point and a quad joining neighboring dots.
-    /// Every subpath winds the same way, so a nonzero fill draws their union with no seams, even
-    /// where the stroke doubles back on itself.
+    /// A stroke `radii[i]` wide to each side of each point: one ribbon along each gentle stretch, and a
+    /// round dot at both ends and every tight turn. Every subpath winds the same way, so a nonzero fill
+    /// draws their union with no seams, even where the stroke doubles back on itself. The window server
+    /// fills the whole path again on every pointer move, so a dot at every point makes long strokes lag.
     private static func band(_ points: [CGPoint], radii: [CGFloat]) -> CGMutablePath {
         let path = CGMutablePath()
-        for (point, radius) in zip(points, radii) {
-            path.addLines(between: (0..<16).map { CGPoint(x: point.x + radius * cos(CGFloat($0) * .pi / 8), y: point.y + radius * sin(CGFloat($0) * .pi / 8)) })
-            path.closeSubpath()
-        }
-        for index in 1..<max(points.count, 1) {
-            let from = points[index - 1], to = points[index]
+        let segments = zip(points, points.dropFirst()).map { from, to in
             let length = hypot(to.x - from.x, to.y - from.y)
-            guard length > 0 else { continue }
-            let normal = CGPoint(x: -(to.y - from.y) / length, y: (to.x - from.x) / length)
-            let (a, b) = (radii[index - 1], radii[index])
-            path.addLines(between: [CGPoint(x: from.x - normal.x * a, y: from.y - normal.y * a), CGPoint(x: to.x - normal.x * b, y: to.y - normal.y * b),
-                                    CGPoint(x: to.x + normal.x * b, y: to.y + normal.y * b), CGPoint(x: from.x + normal.x * a, y: from.y + normal.y * a)])
+            // A repeated point has no direction, so its zero normal leaves it a dot.
+            return (length: length, normal: length > 0 ? CGPoint(x: -(to.y - from.y) / length, y: (to.x - from.x) / length) : .zero)
+        }
+        // The normal across the ribbon at each point, nil where a dot ends it.
+        let joints = points.indices.map { index -> CGPoint? in
+            guard index > 0, index < segments.count else { return nil }
+            let (before, after) = (segments[index - 1], segments[index])
+            let turn = abs(before.normal.x * after.normal.y - before.normal.y * after.normal.x)
+            let isAhead = before.normal.x * after.normal.x + before.normal.y * after.normal.y > 0
+            // Past half a segment, the ribbon's inner side would fold over itself.
+            guard isAhead, turn < 0.3, turn * radii[index] < 0.5 * min(before.length, after.length),
+                  // Where the width changes quickly, as in a short taper, a dot rounds the step.
+                  abs(radii[index] - radii[index - 1]) <= 0.1 * before.length,
+                  abs(radii[index + 1] - radii[index]) <= 0.1 * after.length else { return nil }
+            let sum = CGPoint(x: before.normal.x + after.normal.x, y: before.normal.y + after.normal.y), size = hypot(sum.x, sum.y)
+            return CGPoint(x: sum.x / size, y: sum.y / size)
+        }
+        var start = 0
+        for index in points.indices where joints[index] == nil {
+            let point = points[index], radius = radii[index]
+            path.addLines(between: circle.map { CGPoint(x: point.x + radius * $0.x, y: point.y + radius * $0.y) })
             path.closeSubpath()
+            // The ribbon from the previous dot to this one.
+            if index > 0, segments[start].length > 0 {
+                let offsets = (start...index).map { at -> CGPoint in
+                    let normal = joints[at] ?? segments[at == start ? at : at - 1].normal
+                    return CGPoint(x: normal.x * radii[at], y: normal.y * radii[at])
+                }
+                addRibbon(points[start...index], offsets: offsets, to: path)
+            }
+            start = index
         }
         return path
     }
+
+    /// Adds the area between `points` moved back by their offsets and `points` moved ahead by them.
+    private static func addRibbon(_ points: ArraySlice<CGPoint>, offsets: [CGPoint], to path: CGMutablePath) {
+        let sides = zip(points, offsets)
+        path.addLines(between: sides.map { CGPoint(x: $0.x - $1.x, y: $0.y - $1.y) } + sides.map { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }.reversed())
+        path.closeSubpath()
+    }
+
+    private static let circle = (0..<16).map { CGPoint(x: cos(CGFloat($0) * .pi / 8), y: sin(CGFloat($0) * .pi / 8)) }
 
     /// The control point of a curved arrow. The curve peaks as far from the straight line as the
     /// drag went, on the same side. A nearly straight drag bends by a tenth of the length, toward
